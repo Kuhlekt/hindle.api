@@ -237,6 +237,12 @@ const { neon } = require("@neondatabase/serverless");
 const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
 
+// Magic links in hand-off texts/emails ("join the chat") stay valid this long.
+// Was 3 minutes: agents tapping later landed on the home page with no message.
+const HANDOFF_LINK_MINUTES = Number(process.env.HANDOFF_LINK_MINUTES) || 30;
+// 20 hex chars: same length as the old Math.random tokens (alert_log.token), but unguessable.
+const newLinkToken = () => crypto.randomBytes(10).toString("hex");
+
 // Retry Neon HTTP requests that fail before reaching the database (dropped
 // sockets after idle, DNS blips, compute waking from suspend). Only network-
 // level failures and gateway errors are retried, so a query that reached the
@@ -1609,15 +1615,26 @@ app.post("/api/offline-message", async (req, res) => {
       const cs = cfg?.config?.clicksend || {};
       if (cs.username && cs.apiKey && (cs.notifEmail || org.email)) {
         const toEmail = cs.notifEmail || org.email;
-        const emailBody = `New offline message from ${name || "visitor"} (${email || "no email"}):
-
-"${message}"
-
-Page: ${page || "/"}
-
-Reply at: https://chatbot.hindleconsultants.com`;
+        // Magic link straight into this conversation (same alert_log token as the SMS hand-off)
+        const offToken = newLinkToken();
+        let openUrl = "https://chatbot.hindleconsultants.com";
+        try {
+          await sql`
+            INSERT INTO alert_log (org_id, conversation_id, agent_name, mobile, visitor_name, page, token)
+            VALUES (${orgId}, ${conv.id}, ${"Offline message"}, ${"—"}, ${name || "Website Visitor"}, ${page || "/"}, ${offToken})
+          `;
+          openUrl = `https://chatbot.hindleconsultants.com/?token=${offToken}&conv=${conv.id}`;
+        } catch (e) { console.error("[Offline] alert_log insert failed — email has no magic link:", e.message); }
+        const emailBody =
+          `<div style="font-family:sans-serif;font-size:14px;line-height:1.5">` +
+          `<p>New offline message from <strong>${escHtml(name || "visitor")}</strong> (${escHtml(email || "no email")}):</p>` +
+          `<blockquote style="border-left:3px solid #2563EB;padding-left:12px;margin:12px 0;white-space:pre-wrap">${escHtml(message)}</blockquote>` +
+          `<p>Page: ${escHtml(page || "/")}</p>` +
+          `<p><a href="${openUrl}" style="background:#2563EB;color:#fff;padding:10px 20px;border-radius:6px;text-decoration:none;font-weight:700;display:inline-block">Open the chat</a></p>` +
+          `<p style="color:#64748b;font-size:12px">The button signs you straight in to this conversation for ${HANDOFF_LINK_MINUTES} minutes. After that, sign in and the chat opens. Link: ${openUrl}</p>` +
+          `</div>`;
         const { smtpCfg: offSmtp, csCfg: offCs } = await loadEmailConfig(org.id).catch(()=>({smtpCfg:null,csCfg:cs}));
-        await sendEmail({ to: toEmail, toName: org.name||"Admin", subject: `New offline message — ${name || "Visitor"}`, body: `<pre style="font-family:sans-serif">${emailBody}</pre>`, smtpCfg: offSmtp, csCfg: offCs }).catch(()=>{});
+        await sendEmail({ to: toEmail, toName: org.name||"Admin", subject: `New offline message — ${name || "Visitor"}`, body: emailBody, smtpCfg: offSmtp, csCfg: offCs }).catch(()=>{});
       }
     } catch (_) {}
 
@@ -3170,11 +3187,11 @@ app.get("/api/handoff-token/:token", async (req, res) => {
     const rows = await sql`SELECT * FROM alert_log WHERE token = ${token} LIMIT 1`;
     if (!rows.length) return res.status(404).json({ ok: false, error: "Token not found" });
     const row = rows[0];
-    // Check expiry — 3 minutes
+    // Check expiry
     const age = Date.now() - new Date(row.created_at).getTime();
-    if (age > 3 * 60 * 1000) {
+    if (age > HANDOFF_LINK_MINUTES * 60 * 1000) {
       await sql`UPDATE alert_log SET status = 'expired' WHERE id = ${row.id}`;
-      return res.status(410).json({ ok: false, error: "This link has expired (3-minute limit)." });
+      return res.status(410).json({ ok: false, expired: true, conversation_id: row.conversation_id || null, error: `This link has expired (${HANDOFF_LINK_MINUTES}-minute limit).` });
     }
     // Mark clicked (first use only)
     if (row.status !== "clicked") {
@@ -3210,7 +3227,7 @@ app.get("/api/handoff-token/:token", async (req, res) => {
 
 // ─── Ticket notification webhook (v2 — with magic-link login) ──────────────
 // Replaces the previous /api/helpdesk/webhook/ticket-event route entirely.
-// Now generates a one-time magic token (same alert_log + 3-minute-expiry
+// Now generates a one-time magic token (same alert_log + HANDOFF_LINK_MINUTES expiry
 // pattern as the existing chatbot handoff flow) so the SMS link logs the
 // agent straight into the Tickets tab with that ticket already open —
 // no separate sign-in step.
@@ -3290,7 +3307,7 @@ if (event === "agent_reply") {
 
     // Generate a magic-link token — same pattern as chatbot handoff.
     // alert_log.ticket_id (not conversation_id) marks this as a ticket link.
-    const magicToken = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const magicToken = newLinkToken();
     try {
       await sql`
         INSERT INTO alert_log (org_id, ticket_id, agent_name, mobile, visitor_name, page, token)
@@ -3464,7 +3481,7 @@ app.post("/api/handoff", async (req, res) => {
   } catch (e) { console.error("[Handoff] conv upsert error:", e.message); }
 
   // ── Build magic link ──────────────────────────────────────────────────
-  const handoffToken = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const handoffToken = newLinkToken();
   const magicUrl = `https://chatbot.hindleconsultants.com/?token=${handoffToken}${conversationId?"&conv="+conversationId:""}`;
 
   // ── Log alert ─────────────────────────────────────────────────────────
@@ -3473,7 +3490,7 @@ app.post("/api/handoff", async (req, res) => {
       INSERT INTO alert_log (org_id, conversation_id, agent_name, mobile, visitor_name, page, token)
       VALUES (${resolvedOrgId}, ${conversationId || null}, ${"Widget Handoff"}, ${"—"}, ${visitorLabel}, ${page || "/"}, ${handoffToken})
     `;
-  } catch (e) {}
+  } catch (e) { console.error("[Handoff] alert_log insert failed — magic link will not work:", e.message); }
 
   // ── Send SMS via ClickSend ────────────────────────────────────────────
   let smsSent = false, smsError = null, smsTargets = 0;
@@ -3509,8 +3526,10 @@ app.post("/api/handoff", async (req, res) => {
     smsError = "ClickSend credentials not configured";
   }
 
+  // The magic-link token is NOT returned: this route is public, and the token
+  // signs the holder in as an agent of the tenant.
   res.json({
-    ok: true, smsSent, smsTargets, smsError, token: handoffToken, conversationId,
+    ok: true, smsSent, smsTargets, smsError, conversationId,
     message: smsSent ? "SMS sent to " + smsTargets + " agent(s)" : "Handoff logged — " + (smsError || "SMS not configured"),
   });
 });
