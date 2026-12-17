@@ -243,6 +243,119 @@ const HANDOFF_LINK_MINUTES = Number(process.env.HANDOFF_LINK_MINUTES) || 30;
 // 20 hex chars: same length as the old Math.random tokens (alert_log.token), but unguessable.
 const newLinkToken = () => crypto.randomBytes(10).toString("hex");
 
+// ── SMS: the one way out ─────────────────────────────────────────────────
+// Every text goes through sendSms(). The provider is chosen per tenant:
+//   AWS SNS   for tenants listed in AWS_SMS_TENANTS (comma list of org ids;
+//             "platform" = platform-level texts; "*" = every tenant),
+//   ClickSend for everyone else (tenant creds, platform fallback, as before).
+// AWS needs AWS_SMS_ACCESS_KEY_ID + AWS_SMS_SECRET_ACCESS_KEY (an IAM user with
+// sns:Publish only), AWS_SMS_REGION (default ap-southeast-2) and optionally
+// AWS_SMS_SENDER_ID (once the sender ID is registered).
+// A number gets at most SMS_PER_NUMBER_HOUR texts an hour (default 10), so a
+// burst of public chat hand-offs can never run up the bill.
+const AWS_SMS_TENANTS = String(process.env.AWS_SMS_TENANTS || "").split(",").map(s => s.trim()).filter(Boolean);
+const SMS_PER_NUMBER_HOUR = Number(process.env.SMS_PER_NUMBER_HOUR) || 10;
+const SMS_DEFAULT_COUNTRY = String(process.env.SMS_DEFAULT_COUNTRY || "61").replace(/\D/g, "");
+const smsSentAt = new Map(); // number -> [timestamps in the last hour]
+let snsClient = null;
+
+function smsProviderFor(...ids) {
+  if (!process.env.AWS_SMS_ACCESS_KEY_ID || !process.env.AWS_SMS_SECRET_ACCESS_KEY) return "clicksend";
+  if (AWS_SMS_TENANTS.includes("*")) return "aws";
+  return ids.some(id => id && AWS_SMS_TENANTS.includes(String(id))) ? "aws" : "clicksend";
+}
+
+// E.164 for SNS: "0412 345 678" -> "+61412345678"; "+44..." / "61..." kept.
+function toE164(n) {
+  const raw = String(n || "").trim();
+  const d = raw.replace(/\D/g, "");
+  if (!d) return "";
+  if (raw.startsWith("+")) return "+" + d;
+  if (raw.startsWith("00")) return "+" + d.slice(2);
+  if (d.startsWith("0")) return "+" + SMS_DEFAULT_COUNTRY + d.slice(1);
+  return "+" + d;
+}
+
+function smsAllowed(number) {
+  const now = Date.now();
+  const recent = (smsSentAt.get(number) || []).filter(t => now - t < 3600000);
+  if (recent.length >= SMS_PER_NUMBER_HOUR) { smsSentAt.set(number, recent); return false; }
+  recent.push(now);
+  smsSentAt.set(number, recent);
+  return true;
+}
+
+// sendSms({ provider, to: string|string[], body, cs: { username, apiKey, smsSender } })
+// -> { ok, provider, sent, failed, error }   (ok = every number sent)
+async function sendSms({ provider = "clicksend", to, body, cs = {} }) {
+  const list = (Array.isArray(to) ? to : [to]).map(x => String(x || "").trim()).filter(Boolean);
+  const result = { ok: false, provider, sent: 0, failed: 0, error: null };
+  if (!list.length) { result.error = "No number"; return result; }
+
+  const numbers = [];
+  for (const n of list) {
+    if (smsAllowed(toE164(n) || n)) numbers.push(n);
+    else { result.failed++; result.error = "Hourly text limit reached for " + n; }
+  }
+
+  if (provider === "aws") {
+    try {
+      if (!snsClient) {
+        const { SNSClient } = require("@aws-sdk/client-sns");
+        snsClient = new SNSClient({
+          region: process.env.AWS_SMS_REGION || "ap-southeast-2",
+          credentials: { accessKeyId: process.env.AWS_SMS_ACCESS_KEY_ID, secretAccessKey: process.env.AWS_SMS_SECRET_ACCESS_KEY },
+        });
+      }
+      const { PublishCommand } = require("@aws-sdk/client-sns");
+      const attrs = { "AWS.SNS.SMS.SMSType": { DataType: "String", StringValue: "Transactional" } };
+      if (process.env.AWS_SMS_SENDER_ID) attrs["AWS.SNS.SMS.SenderID"] = { DataType: "String", StringValue: process.env.AWS_SMS_SENDER_ID.slice(0, 11) };
+      for (const n of numbers) {
+        const e164 = toE164(n);
+        try {
+          await snsClient.send(new PublishCommand({ PhoneNumber: e164, Message: body, MessageAttributes: attrs }));
+          result.sent++;
+        } catch (e) {
+          result.failed++;
+          result.error = e.name ? `${e.name}: ${e.message}` : e.message;
+          console.error(`[SMS] AWS send to ${e164.slice(0, 5)}… failed:`, result.error);
+        }
+      }
+    } catch (e) {
+      result.failed += numbers.length - result.sent;
+      result.error = e.message;
+      console.error("[SMS] AWS error:", e.message);
+    }
+  } else {
+    if (!cs.username || !cs.apiKey) {
+      result.failed += numbers.length;
+      result.error = "ClickSend credentials not configured";
+    } else if (numbers.length) {
+      try {
+        const from = (cs.smsSender || "HINDLE").substring(0, 11);
+        const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Basic " + Buffer.from(cs.username + ":" + cs.apiKey).toString("base64") },
+          body: JSON.stringify({ messages: numbers.map(n => ({ source: "sdk", to: n, from, body, schedule: 0 })) }),
+          timeout: 10000,
+        });
+        const d = await r.json();
+        const msgs = d?.data?.messages || [];
+        const okCount = msgs.filter(m => m.status === "SUCCESS").length;
+        result.sent += okCount;
+        result.failed += numbers.length - okCount;
+        if (okCount < numbers.length) result.error = msgs.find(m => m.status !== "SUCCESS")?.status || d?.response_msg || "Send failed";
+      } catch (e) {
+        result.failed += numbers.length;
+        result.error = e.message;
+      }
+    }
+  }
+  result.ok = result.sent > 0 && result.failed === 0;
+  console.log(`[SMS] ${provider}: sent ${result.sent}, failed ${result.failed}${result.error ? " — " + result.error : ""}`);
+  return result;
+}
+
 // Retry Neon HTTP requests that fail before reaching the database (dropped
 // sockets after idle, DNS blips, compute waking from suspend). Only network-
 // level failures and gateway errors are retried, so a query that reached the
@@ -2031,27 +2144,19 @@ app.post("/api/admin-settings", requireAuth, requireSuper, async (req, res) => {
       const rows = await sql`SELECT config FROM tenant_configs WHERE tenant_id = 'platform' LIMIT 1`;
       const cfg = rows.length ? rows[0].config : {};
       const cs = cfg._superConfig?.clicksend || cfg.clicksend || {};
-      dbg.push(`config_source: ${cfg._superConfig?.clicksend ? "_superConfig.clicksend" : cfg.clicksend ? "clicksend" : "none"}`);
+      const provider = smsProviderFor("platform");
+      dbg.push(`provider: ${provider}`);
       const username = cs.username || process.env.CLICKSEND_USERNAME;
       const apiKey = cs.apiKey || process.env.CLICKSEND_API_KEY;
       const sender = cs.smsSender || "HINDLE";
-      dbg.push(`credentials: username=${username?"set":"MISSING"} apiKey=${apiKey?"set":"MISSING"}`);
-      dbg.push(`sender: ${sender} | to: ${testSMS}`);
-      if (!username || !apiKey) { console.log("[TEST SMS] FAIL - missing creds"); return res.json({ ok: false, smsError: "ClickSend credentials not set", debug: dbg }); }
-      const payload = { messages: [{ source: "sdk", to: testSMS, body: `[TEST] Hindle SMS test from ${sender}.`, from: sender }] };
-      dbg.push(`payload: ${JSON.stringify(payload)}`);
-      console.log("[TEST SMS] Sending:", JSON.stringify(payload));
-      const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Authorization": "Basic " + Buffer.from(username + ":" + apiKey).toString("base64") },
-        body: JSON.stringify(payload),
-      });
-      const d = await r.json();
-      const msgStatus = d?.data?.messages?.[0]?.status;
-      const ok = msgStatus === "SUCCESS";
-      dbg.push(`http: ${r.status} | msg_status: ${msgStatus} | response: ${JSON.stringify(d).slice(0,400)}`);
-      console.log("[TEST SMS] Response:", JSON.stringify(d));
-      return res.json({ ok, smsSent: ok, smsError: ok ? null : (msgStatus || "Send failed"), debug: dbg });
+      if (provider === "clicksend") {
+        dbg.push(`config_source: ${cfg._superConfig?.clicksend ? "_superConfig.clicksend" : cfg.clicksend ? "clicksend" : "none"}`);
+        dbg.push(`credentials: username=${username?"set":"MISSING"} apiKey=${apiKey?"set":"MISSING"}`);
+      }
+      dbg.push(`sender: ${provider === "aws" ? (process.env.AWS_SMS_SENDER_ID || "(AWS shared number)") : sender} | to: ${testSMS}`);
+      const r = await sendSms({ provider, to: testSMS, body: `[TEST] Hindle SMS test from ${sender}.`, cs: { username, apiKey, smsSender: sender } });
+      dbg.push(`sent: ${r.sent} | failed: ${r.failed}${r.error ? " | error: " + r.error : ""}`);
+      return res.json({ ok: r.ok, smsSent: r.ok, smsError: r.ok ? null : (r.error || "Send failed"), debug: dbg });
     } catch (e) { console.error("[TEST SMS] Exception:", e.message); return res.json({ ok: false, smsError: e.message, debug: dbg }); }
   }
 
@@ -2432,40 +2537,26 @@ app.post("/api/invite-agent", async (req, res) => {
     }
 
     // Load ClickSend creds (tenant first, then platform fallback)
+    const tenant = req._ownOrg || tenantId;
     let cs = {};
-    for (const tid of [tenantId, "platform"]) {
+    for (const tid of [tenant, "platform"]) {
       if (!tid) continue;
       const rows = await sql`SELECT config FROM tenant_configs WHERE tenant_id = ${tid} LIMIT 1`;
       if (rows.length && rows[0].config?.clicksend?.username) { cs = rows[0].config.clicksend; break; }
     }
-
-    if (!cs.username || !cs.apiKey) {
+    const provider = smsProviderFor(tenant);
+    if (provider === "clicksend" && (!cs.username || !cs.apiKey)) {
       return res.json({ ok: false, passwordSet: true, tempPassword, sendErr: "ClickSend not configured" });
     }
 
+    // The text never carries the password: texts sit on lock screens and in
+    // provider logs. The inviting admin sees the temporary password and passes
+    // it on another way.
     const loginUrl = "https://chatbot.hindleconsultants.com";
-    const smsBody  = `Hi ${name || "there"}, you're invited to Hindle AI. Login: ${loginUrl} Email: ${email} Password: ${tempPassword} (change after first login)`;
-    const auth     = "Basic " + Buffer.from(cs.username + ":" + cs.apiKey).toString("base64");
+    const smsBody  = `Hi ${name || "there"}, you're invited to Hindle AI. Sign in at ${loginUrl} with ${email}. Your admin will give you a temporary password, which you change when you first sign in.`;
 
-    let sent = false;
-    let sendErr = null;
-    try {
-      const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: auth },
-        body: JSON.stringify({
-          messages: [{ source: "sdk", to: mobile, from: (cs.smsSender || "HINDLE").substring(0, 11), body: smsBody, schedule: 0 }],
-        }),
-        signal: AbortSignal.timeout(10000),
-      });
-      const d = await r.json();
-      sent = d?.data?.messages?.[0]?.status === "SUCCESS";
-      if (!sent) sendErr = d?.data?.messages?.[0]?.status || JSON.stringify(d).substring(0, 120);
-    } catch (fetchErr) {
-      sendErr = fetchErr.message;
-    }
-
-    res.json({ ok: sent, passwordSet: true, tempPassword, sendErr });
+    const r = await sendSms({ provider, to: mobile, body: smsBody, cs });
+    res.json({ ok: r.ok, passwordSet: true, tempPassword, sendErr: r.ok ? null : r.error });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -3107,8 +3198,11 @@ app.post("/api/auth", async (req, res) => {
 // ─────────────────────────────────────────────
 app.post("/api/sms-test", async (req, res) => {
   let { username, apiKey, to, sender, tenantId } = req.body;
+  // Tenant users test their own tenant only; a super admin with no tenant tests the platform.
+  tenantId = req._ownOrg || tenantId || "platform";
+  const provider = (username && apiKey) ? "clicksend" : smsProviderFor(tenantId);
   // If tenantId supplied, load credentials from DB
-  if (tenantId && (!username || !apiKey)) {
+  if (provider === "clicksend" && tenantId && (!username || !apiKey)) {
     try {
       // Try own tenant config first, then platform fallback
       for (const tid of [tenantId, "platform"]) {
@@ -3122,21 +3216,16 @@ app.post("/api/sms-test", async (req, res) => {
       }
     } catch (_) {}
   }
-  if (!username || !apiKey) return res.status(400).json({ ok: false, error: "ClickSend credentials not configured" });
+  if (provider === "clicksend" && (!username || !apiKey)) return res.status(400).json({ ok: false, error: "ClickSend credentials not configured" });
   if (!to) return res.status(400).json({ ok: false, error: "to (phone number) required" });
   try {
-    const body = { messages: [{ source: "sdk", body: "This is a test message from Hindle Consultants. If you received this, SMS is working.", to, from: sender || "HINDLE" }] };
-    const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: "Basic " + Buffer.from(`${username}:${apiKey}`).toString("base64") },
-      body: JSON.stringify(body),
+    const r = await sendSms({
+      provider, to,
+      body: "This is a test message from Hindle Consultants. If you received this, SMS is working.",
+      cs: { username, apiKey, smsSender: sender || "HINDLE" },
     });
-    const d = await r.json();
-    if (d.response_code === "SUCCESS" || d.data?.messages?.[0]?.status === "SUCCESS") {
-      res.json({ ok: true, detail: d });
-    } else {
-      res.status(400).json({ ok: false, error: d.response_msg || "ClickSend returned an error", detail: d });
-    }
+    if (r.ok) res.json({ ok: true, provider });
+    else res.status(400).json({ ok: false, provider, error: r.error || "Send failed" });
   } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
@@ -3300,7 +3389,8 @@ if (event === "agent_reply") {
       } catch (e) {}
     }
     const cs = tenantConfig.clicksend || {};
-    if (!cs.username || !cs.apiKey) {
+    const provider = smsProviderFor(org.id);
+    if (provider === "clicksend" && (!cs.username || !cs.apiKey)) {
       return res.json({ ok: true, smsSent: false, reason: "ClickSend not configured for this tenant" });
     }
     const smsSender = (cs.smsSender || "HINDLE").substring(0, 11);
@@ -3323,17 +3413,9 @@ if (event === "agent_reply") {
 
     let smsSent = false, smsError = null;
     try {
-      const auth = "Basic " + Buffer.from(cs.username + ":" + cs.apiKey).toString("base64");
-      const msgs = targets.map(a => ({ source: "sdk", to: a.mobile, from: smsSender, body: smsBody, schedule: 0 }));
-      const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: auth },
-        body: JSON.stringify({ messages: msgs }),
-        signal: AbortSignal.timeout(8000),
-      });
-      const d = await r.json();
-      smsSent = d?.data?.messages?.every(m => m.status === "SUCCESS");
-      smsError = smsSent ? null : (d?.data?.messages?.[0]?.status || "Send failed");
+      const r = await sendSms({ provider, to: targets.map(a => a.mobile), body: smsBody, cs: { ...cs, smsSender } });
+      smsSent = r.ok;
+      smsError = r.ok ? null : (r.error || "Send failed");
       try { await sql`UPDATE alert_log SET status = ${smsSent ? "sent" : "failed"} WHERE token = ${magicToken}`; } catch (_) {}
     } catch (e) {
       smsError = e.message;
@@ -3492,10 +3574,11 @@ app.post("/api/handoff", async (req, res) => {
     `;
   } catch (e) { console.error("[Handoff] alert_log insert failed — magic link will not work:", e.message); }
 
-  // ── Send SMS via ClickSend ────────────────────────────────────────────
+  // ── Send SMS (AWS SNS or ClickSend, per tenant) ──────────────────────
   let smsSent = false, smsError = null, smsTargets = 0;
+  const provider = smsProviderFor(resolvedOrgId, tenantId);
 
-  if (cs.username && cs.apiKey) {
+  if (provider === "aws" || (cs.username && cs.apiKey)) {
     const targets = agentsList.filter(a =>
   a.mobile &&
   a.sms_alerts !== false &&
@@ -3505,18 +3588,10 @@ app.post("/api/handoff", async (req, res) => {
     smsTargets = targets.length;
     if (targets.length) {
       try {
-        const auth    = "Basic " + Buffer.from(cs.username + ":" + cs.apiKey).toString("base64");
         const smsBody = "[" + smsSender + "] " + visitorLabel + " on " + (page || "/") + " wants to chat. Join: " + magicUrl;
-        const msgs    = targets.map(a => ({ source: "sdk", to: a.mobile, from: smsSender, body: smsBody, schedule: 0 }));
-        const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: auth },
-          body: JSON.stringify({ messages: msgs }),
-          signal: AbortSignal.timeout(8000),
-        });
-        const d = await r.json();
-        smsSent  = d?.data?.messages?.every(m => m.status === "SUCCESS");
-        smsError = smsSent ? null : (d?.data?.messages?.[0]?.status || "Send failed");
+        const r = await sendSms({ provider, to: targets.map(a => a.mobile), body: smsBody, cs: { ...cs, smsSender } });
+        smsSent  = r.ok;
+        smsError = r.ok ? null : (r.error || "Send failed");
         try { await sql`UPDATE alert_log SET status = ${smsSent ? "sent" : "failed"} WHERE token = ${handoffToken}`; } catch (_) {}
       } catch (e) { smsError = e.message; }
     } else {
@@ -3610,26 +3685,7 @@ app.post("/api/auth/magic-verify", async (req, res) => {
 // (removed) /api/auth/set-password — set any agent password without auth
 
 
-// ─────────────────────────────────────────────
-// POST /api/sms-test  — test ClickSend credentials
-// ─────────────────────────────────────────────
-app.post("/api/sms-test", async (req, res) => {
-  const { username, apiKey, to, sender } = req.body;
-  if (!username || !apiKey || !to) return res.status(400).json({ error: "username, apiKey, and to are required" });
-  try {
-    const auth = "Basic " + Buffer.from(username + ":" + apiKey).toString("base64");
-    const from = (sender || "HINDLE").substring(0, 11);
-    const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: auth },
-      body: JSON.stringify({ messages: [{ source: "sdk", to, from, body: "Hindle SMS test — your ClickSend integration is working correctly.", schedule: 0 }] }),
-      signal: AbortSignal.timeout(8000),
-    });
-    const d = await r.json();
-    const ok = d?.data?.messages?.[0]?.status === "SUCCESS";
-    res.json({ ok, status: d?.data?.messages?.[0]?.status || "unknown", raw: d });
-  } catch (e) { res.status(500).json({ error: e.message }); }
-});
+// (removed) a second POST /api/sms-test — never reached: Express runs the first one above.
 
 // ─────────────────────────────────────────────
 // AUDIT LOG
@@ -4079,13 +4135,10 @@ async function sendAccessRequestNotifications(reqRow, { isResend = false } = {})
     try {
       const [platRow] = await sql`SELECT config FROM tenant_configs WHERE tenant_id = 'platform' LIMIT 1`;
       const cs = platRow?.config?._superConfig?.clicksend || platRow?.config?.clicksend || {};
-      if (cs.username && cs.apiKey) {
+      const provider = smsProviderFor(org_id);
+      if (provider === "aws" || (cs.username && cs.apiKey)) {
         const body = `${onBehalfOf} support access request${isResend ? " (new link)" : ""} pending your approval: ${approveUrl} (valid 1 hr). Expired? Get a new link: ${resendUrl}`;
-        const r = await fetch("https://rest.clicksend.com/v3/sms/send", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: "Basic " + Buffer.from(`${cs.username}:${cs.apiKey}`).toString("base64") },
-          body: JSON.stringify({ messages: [{ source: "sdk", to: contactMobile, from: (cs.smsSender || "HINDLE").substring(0, 11), body }] }),
-        });
+        const r = await sendSms({ provider, to: contactMobile, body, cs });
         sent.sms = r.ok;
       }
     } catch (e) { console.error("[AccessRequest] SMS error:", e.message); }
